@@ -161,6 +161,10 @@ pub(super) struct Swapchain {
     retired: AtomicBool,
     /// The newest frame queued for presentation here (set when the frame is encoded).
     pub latest: AtomicU64,
+    /// Android: the newest frame handed to the present worker (`Batch::hand_to_presenter`). A
+    /// frame there is skipped only for a newer one already handed on, never for one still being
+    /// encoded: with frames in flight `latest` was always newer, so every frame of an animation was skipped.
+    pub queued: AtomicU64,
     /// A frame that found no free image, waiting on the queue worker for its next try
     /// (`Batch::show`). Only the queue worker takes or fills it.
     pub pending: Mutex<Option<super::device::LaterJob>>,
@@ -189,6 +193,9 @@ pub(super) struct Present {
     /// The frame's window target, left in TRANSFER_SRC_OPTIMAL by the frame's command buffer.
     pub image: Arc<super::Image>,
     pub frame: u64,
+    /// Android: the worker that shows it (`Batch::hand_to_presenter`).
+    #[cfg(target_os = "android")]
+    pub presenter: Arc<Worker>,
 }
 
 pub(super) enum Shown {
@@ -208,9 +215,14 @@ impl Swapchain {
     /// that the compositor released a buffer only while it may wait in vkAcquireNextImageKHR
     /// (it reads its event queue there). With 0, after the third present every acquire was
     /// NOT_READY/TIMEOUT and every later frame was dropped (149, weston, video at ~0 fps shown).
+    ///
+    /// Android: called on the present worker instead (`Batch::hand_to_presenter`), which may wait here. Android
+    /// 10's loader ignores the acquire's timeout ("non-infinite timeouts not yet implemented"): it
+    /// blocks until the compositor frees an image. And the copy is waited for before the present
+    /// (see there).
     pub fn show(&self, image: &super::Image) -> Result<Shown, String> {
         if self.retired.load(Ordering::Acquire) || self.dirty.load(Ordering::Acquire) { return Ok(Shown::Dropped); }
-        let _host = lock(&self.host);
+        let host = lock(&self.host);
         let available = Semaphore::new(self.dev.clone()).map_err(|e| format!("acquire semaphore key={:?}: {e}", self.key))?;
         let result = unsafe { self.dev.raw.acquire_next_image(self.raw, ACQUIRE_WAIT_NS, available.raw, vk::Fence::null()) };
         if log_enabled() && !self.logged_acquire.load(Ordering::Relaxed) && !self.logged_acquire.swap(true, Ordering::Relaxed) {
@@ -219,8 +231,18 @@ impl Swapchain {
         let index = match result {
             Ok((index, suboptimal)) => {
                 if suboptimal {
-                    if log_enabled() { eprintln!("[hal-vulkan] vkAcquireNextImageKHR key={:?}: SUBOPTIMAL_KHR; rebuilding swapchain", self.key); }
-                    self.dirty.store(true, Ordering::Release);
+                    // Android 10+ answers SUBOPTIMAL to every acquire and present of a chain whose
+                    // pre-transform (IDENTITY: the compositor rotates) is not the surface's current
+                    // transform, as on a device whose natural orientation is portrait shown in
+                    // landscape; the chain stays valid. A real size change is rebuilt by the size
+                    // check (`Windows::swapchain`), so on Android SUBOPTIMAL is no reason. Rebuilding
+                    // after every present, each rebuild waiting for the queue to go idle (up to 2 s),
+                    // put 6 of 365 encoded frames on screen during an animation.
+                    #[cfg(not(target_os = "android"))]
+                    {
+                        if log_enabled() { eprintln!("[hal-vulkan] vkAcquireNextImageKHR key={:?}: SUBOPTIMAL_KHR; rebuilding swapchain", self.key); }
+                        self.dirty.store(true, Ordering::Release);
+                    }
                 }
                 index
             }
@@ -273,7 +295,24 @@ impl Swapchain {
             dev.queue_submit(self.dev.queue, &[info], b.fence).map_err(|e| format!("blit submit: {e:?}"))?;
         }
         b.available = Some(available); // waited on by that copy: kept until its fence is waited
+        let copied = b.fence;
         drop(blits);
+        // Android: the copy is finished before the image is presented. Presented with only the
+        // `ready` semaphore, a Lenovo YT-X705F (Qualcomm msm8937, Android 10) composited the image
+        // before the copy into it was done: the window went black for 30-70 ms on most redraws
+        // after input, or showed only its upper part (screen recordings: 15 of 15 screen changes;
+        // none with this wait). The present worker waits, never the queue worker, and without
+        // `host`: holding it for the copy (20-40 ms there) made the HAL thread skip the swapchain
+        // rebuild of a rotation (`Windows::swapchain` only tries `host`), and the window kept the
+        // old size's image. Presenting an image of a swapchain replaced meanwhile is allowed.
+        #[cfg(target_os = "android")]
+        let _host = {
+            drop(host);
+            unsafe { dev.wait_for_fences(&[copied], true, u64::MAX) }.map_err(|e| format!("blit wait: {e:?}"))?;
+            lock(&self.host)
+        };
+        #[cfg(not(target_os = "android"))]
+        let _host = { let _ = copied; host };
         let waits = [self.ready[index as usize].raw];
         let chains = [self.raw];
         let indices = [index];
@@ -282,6 +321,16 @@ impl Swapchain {
             unsafe { self.dev.raw.queue_present(self.dev.queue, &vk::PresentInfoKHR::default()
                 .wait_semaphores(&waits).swapchains(&chains).image_indices(&indices)) }
         };
+        // Android: retired meanwhile, the retirement's queue idle (`Windows::retire`, on the queue
+        // worker) may have run before this present: the queue is drained again, so the swapchain
+        // is never destroyed under it.
+        #[cfg(target_os = "android")]
+        if self.retired.load(Ordering::Acquire) {
+            let _queue = lock(&self.dev.queue_lock);
+            if let Err(e) = unsafe { self.dev.raw.queue_wait_idle(self.dev.queue) } {
+                eprintln!("[hal-vulkan] retired swapchain key={:?}: vkQueueWaitIdle failed: {e:?}", self.key);
+            }
+        }
         if result.is_ok() && log_enabled() && !self.logged_present.load(Ordering::Relaxed)
             && !self.logged_present.swap(true, Ordering::Relaxed) {
             eprintln!("[hal-vulkan] first frame presented key={:?} generation={} swapchain={:?} image={index} size={:?} (vkQueuePresentKHR succeeded)",
@@ -290,8 +339,13 @@ impl Swapchain {
         match result {
             Ok(false) => Ok(Shown::Presented),
             Ok(true) => {
-                if log_enabled() { eprintln!("[hal-vulkan] vkQueuePresentKHR key={:?}: SUBOPTIMAL_KHR; rebuilding swapchain", self.key); }
-                self.dirty.store(true, Ordering::Release); Ok(Shown::Presented)
+                // Android: a pre-transform SUBOPTIMAL is no reason to rebuild (see the acquire above)
+                #[cfg(not(target_os = "android"))]
+                {
+                    if log_enabled() { eprintln!("[hal-vulkan] vkQueuePresentKHR key={:?}: SUBOPTIMAL_KHR; rebuilding swapchain", self.key); }
+                    self.dirty.store(true, Ordering::Release);
+                }
+                Ok(Shown::Presented)
             }
             Err(vk::Result::ERROR_SURFACE_LOST_KHR) => {
                 eprintln!("[hal-vulkan] vkQueuePresentKHR key={:?}: ERROR_SURFACE_LOST_KHR; recreating surface", self.key);
@@ -451,7 +505,7 @@ impl Windows {
             .map_err(|e| format!("vkCreateSwapchainKHR size={extent:?} format={:?} color_space={:?} alpha={alpha:?} present_mode=FIFO: {e:?}", fmt.format, fmt.color_space))?;
         let mut out = Swapchain { dev, surface, raw, images: Vec::new(), ready: Vec::new(), size: [extent.width, extent.height],
             host: Mutex::new(()), key, logged_acquire: AtomicBool::new(false), logged_present: AtomicBool::new(false), generation, requested, transparent, dirty: AtomicBool::new(false), lost: AtomicBool::new(false),
-            retired: AtomicBool::new(false), latest: AtomicU64::new(0), pending: Mutex::new(None), blits: Mutex::new(Vec::new()) };
+            retired: AtomicBool::new(false), latest: AtomicU64::new(0), queued: AtomicU64::new(0), pending: Mutex::new(None), blits: Mutex::new(Vec::new()) };
         out.images = unsafe { out.dev.raw.get_swapchain_images(raw) }.map_err(|e| format!("vkGetSwapchainImagesKHR: {e:?}"))?;
         if out.images.is_empty() { return Err("vkGetSwapchainImagesKHR returned no images".into()); }
         for _ in &out.images {
