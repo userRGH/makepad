@@ -373,4 +373,7 @@ hal_events! {
     PrintResult = 160, print_result { req: u32, status: u32, message: rng };
     /// On-demand semantic lookup for every window in the session; `query` is UTF-8.
     A11yLookup = 161, a11y_lookup { seq: u32, query: rng };
+    /// The system's light/dark appearance changed (`dark`: 1 dark, 0 light): sent when the OS
+    /// says so, so an app that follows the system theme never has to poll it.
+    Appearance = 163, appearance { dark: u32 };
 }

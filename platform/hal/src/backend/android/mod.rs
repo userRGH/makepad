@@ -17,7 +17,7 @@ pub mod jni;
 #[cfg(target_os = "android")]
 pub mod inject;
 #[cfg(target_os = "android")]
-pub use shell::{open, AndroidBackend, AndroidParams};
+pub use shell::{open, AndroidBackend, AndroidParams, host_dark};
 #[cfg(target_os = "android")]
 pub use surface::{AndroidEglSurfaces, AndroidSurfaces};
 #[cfg(target_os = "android")]
